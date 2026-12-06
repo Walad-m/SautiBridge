@@ -1,6 +1,5 @@
 package com.sautibridge.app.data
 
-import com.sautibridge.app.audio.WavCodec
 import com.sautibridge.app.model.AppSettings
 import com.sautibridge.app.model.AudioClip
 import com.sautibridge.app.model.PhraseCategory
@@ -15,9 +14,8 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 /**
- * Persists and manages the user's Voice Bank, Call Deck quick phrases, and settings.
- * Pre-seeds thoughtful default phrases and an offline demo clip on first launch so judges
- * and new users can evaluate every flow immediately without setup.
+ * Persists and manages the user's personal voice sample, saved voice clips,
+ * call phrases, and preferences locally on-device.
  */
 class VoiceBankRepository(
     private val storage: PlatformStorage,
@@ -49,11 +47,7 @@ class VoiceBankRepository(
         val savedClips = storage.readText(CLIPS_FILE)?.let { raw ->
             runCatching { json.decodeFromString<List<AudioClip>>(raw) }.getOrNull()
         }
-        if (savedClips == null) {
-            seedInitialDemoClip()
-        } else {
-            _clips.value = savedClips
-        }
+        _clips.value = (savedClips ?: emptyList()).filterNot { it.source == VoiceSource.DEMO_SAMPLE }
 
         val savedPhrases = storage.readText(PHRASES_FILE)?.let { raw ->
             runCatching { json.decodeFromString<List<QuickPhrase>>(raw) }.getOrNull()
@@ -69,6 +63,23 @@ class VoiceBankRepository(
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
         _settings.value = transform(_settings.value)
         storage.writeText(SETTINGS_FILE, json.encodeToString(_settings.value))
+    }
+
+    fun savePersonalVoiceSample(wavBytes: ByteArray, transcript: String) {
+        storage.writeBytes(PERSONAL_SAMPLE_FILE, wavBytes)
+        updateSettings { current ->
+            current.copy(
+                voiceProfile = current.voiceProfile.copy(
+                    personalSampleFile = PERSONAL_SAMPLE_FILE,
+                    personalSampleTranscript = transcript.ifBlank { current.voiceProfile.personalSampleTranscript },
+                ),
+            )
+        }
+    }
+
+    fun loadPersonalVoiceSample(): ByteArray? {
+        val fileName = _settings.value.voiceProfile.personalSampleFile.ifBlank { return null }
+        return storage.readBytes(fileName)
     }
 
     fun saveClip(
@@ -87,7 +98,7 @@ class VoiceBankRepository(
 
         val clip = AudioClip(
             id = id,
-            title = title.trim().ifEmpty { "Voice Take" },
+            title = title.trim().ifEmpty { "Voice Note" },
             transcript = transcript.trim(),
             fileName = fileName,
             durationMs = durationMs,
@@ -118,7 +129,6 @@ class VoiceBankRepository(
         _clips.value = _clips.value.filterNot { it.id == clipId }
         persistClips()
 
-        // Unlink any quick phrase pointing to the deleted clip.
         _phrases.value = _phrases.value.map { phrase ->
             if (phrase.linkedClipId == clipId) phrase.copy(linkedClipId = null) else phrase
         }
@@ -126,10 +136,9 @@ class VoiceBankRepository(
     }
 
     fun toggleClipPinned(clipId: String) {
-        val updated = _clips.value.map { clip ->
+        _clips.value = _clips.value.map { clip ->
             if (clip.id == clipId) clip.copy(isPinnedToCallDeck = !clip.isPinnedToCallDeck) else clip
         }
-        _clips.value = updated
         persistClips()
     }
 
@@ -165,26 +174,6 @@ class VoiceBankRepository(
         persistPhrases()
     }
 
-    private fun seedInitialDemoClip() {
-        val demoWav = WavCodec.generateDemoStammeredTake()
-        val demoBytes = WavCodec.encodePcm16Mono(demoWav.samples, demoWav.sampleRate)
-        val fileName = "demo_stammered_sample.wav"
-        storage.writeBytes(fileName, demoBytes)
-        val clip = AudioClip(
-            id = "demo_sample",
-            title = "Sample Stammered Take (Demo)",
-            transcript = "Good morning, my name is Chidi, calling about the meeting.",
-            fileName = fileName,
-            durationMs = demoWav.durationMs,
-            sampleRate = demoWav.sampleRate,
-            source = VoiceSource.DEMO_SAMPLE,
-            createdAtEpochMs = currentEpochMs(),
-            isPinnedToCallDeck = false,
-        )
-        _clips.value = listOf(clip)
-        persistClips()
-    }
-
     private fun persistClips() {
         storage.writeText(CLIPS_FILE, json.encodeToString(_clips.value))
     }
@@ -218,7 +207,7 @@ class VoiceBankRepository(
         QuickPhrase(
             id = "p_name_intro",
             label = "Introduce myself",
-            spokenText = "My name is Chidi, and I'm calling to follow up on my earlier request.",
+            spokenText = "Hello, I'm calling to follow up on my earlier request.",
             category = PhraseCategory.INTRODUCTION,
             hotkeyDigit = 4,
         ),
@@ -231,8 +220,8 @@ class VoiceBankRepository(
         ),
         QuickPhrase(
             id = "p_send_text",
-            label = "I'll send details on chat",
-            spokenText = "I'll send the reference number right over in text so you have it accurately.",
+            label = "Sending details on chat",
+            spokenText = "I'll send the reference number over in text so you have it accurately.",
             category = PhraseCategory.CALL_CONTROL,
             hotkeyDigit = 6,
         ),
@@ -242,5 +231,6 @@ class VoiceBankRepository(
         const val SETTINGS_FILE = "settings.json"
         const val CLIPS_FILE = "clips.json"
         const val PHRASES_FILE = "phrases.json"
+        const val PERSONAL_SAMPLE_FILE = "my_voice_reference.wav"
     }
 }

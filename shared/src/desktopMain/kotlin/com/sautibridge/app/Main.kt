@@ -18,7 +18,7 @@ fun main() = application {
     val audio = PlatformAudioController()
     val controller = createSautiBridgeController(storage, audio)
 
-    val windowState = rememberWindowState(width = 880.dp, height = 740.dp)
+    val windowState = rememberWindowState(width = 1020.dp, height = 740.dp)
 
     Window(
         onCloseRequest = {
@@ -26,7 +26,7 @@ fun main() = application {
             exitApplication()
         },
         state = windowState,
-        title = "SautiBridge — Real-Voice Studio & Call Deck",
+        title = "SautiBridge",
         onPreviewKeyEvent = { event ->
             if (event.type == KeyEventType.KeyDown && event.isAltPressed) {
                 val digit = when (event.key) {

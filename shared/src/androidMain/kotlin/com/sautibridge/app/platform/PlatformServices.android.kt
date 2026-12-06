@@ -21,11 +21,17 @@ import com.sautibridge.app.audio.WavData
 import com.sautibridge.app.model.AudioOutputDevice
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
+import kotlin.math.sqrt
 
 actual fun createPlatformHttpClient(): HttpClient = HttpClient(OkHttp)
 
@@ -63,6 +69,12 @@ actual class PlatformAudioController(
     private val context: Context,
     private val permissionRequester: ((Boolean) -> Unit) -> Unit,
 ) {
+    private val _micLevel = MutableStateFlow(0f)
+    actual val micLevel: StateFlow<Float> = _micLevel.asStateFlow()
+
+    private val _playbackProgress = MutableStateFlow(0f)
+    actual val playbackProgress: StateFlow<Float> = _playbackProgress.asStateFlow()
+
     private val isRecordingFlag = AtomicBoolean(false)
     private var audioRecord: AudioRecord? = null
     private var recordingThread: Thread? = null
@@ -127,8 +139,10 @@ actual class PlatformAudioController(
                 val read = recorder.read(buffer, 0, buffer.size)
                 if (read > 0) {
                     out.write(buffer, 0, read)
+                    _micLevel.value = computeChunkLevel(buffer, read)
                 }
             }
+            _micLevel.value = 0f
         }
     }
 
@@ -143,6 +157,7 @@ actual class PlatformAudioController(
         audioRecord = null
         recordingThread = null
         recordedStream = null
+        _micLevel.value = 0f
 
         val sampleCount = rawBytes.size / 2
         val samples = ShortArray(sampleCount) { i ->
@@ -155,8 +170,8 @@ actual class PlatformAudioController(
 
     actual fun listOutputDevices(): List<AudioOutputDevice> {
         val list = mutableListOf(
-            AudioOutputDevice(id = "speaker", name = "Phone Speaker / Media Output", isVirtualMicCandidate = false),
-            AudioOutputDevice(id = "voice_comm", name = "Headset / Call Earpiece Route", isVirtualMicCandidate = false),
+            AudioOutputDevice(id = "speaker", name = "Phone Speaker", isVirtualMicCandidate = false),
+            AudioOutputDevice(id = "voice_comm", name = "Headset / Earpiece", isVirtualMicCandidate = false),
         )
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         if (audioManager != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -215,20 +230,24 @@ actual class PlatformAudioController(
 
         activeTrack = track
         isPlayingFlag.set(true)
+        _playbackProgress.value = 0f
         track.play()
 
         thread(isDaemon = true, name = "SautiBridge-Android-Play") {
             try {
                 var offset = 0
+                val total = wav.samples.size.coerceAtLeast(1)
                 val chunkShorts = 2048
                 while (isPlayingFlag.get() && offset < wav.samples.size) {
                     val count = minOf(chunkShorts, wav.samples.size - offset)
                     val written = track.write(wav.samples, offset, count)
                     if (written <= 0) break
                     offset += written
+                    _playbackProgress.value = (offset.toFloat() / total).coerceIn(0f, 1f)
                 }
                 if (isPlayingFlag.get()) {
                     track.stop()
+                    _playbackProgress.value = 1f
                 }
             } catch (_: Throwable) {
                 // Playback ended cleanly.
@@ -236,6 +255,7 @@ actual class PlatformAudioController(
                 runCatching { track.release() }
                 activeTrack = null
                 isPlayingFlag.set(false)
+                _playbackProgress.value = 0f
                 onComplete()
             }
         }
@@ -249,6 +269,7 @@ actual class PlatformAudioController(
             runCatching { track.release() }
         }
         activeTrack = null
+        _playbackProgress.value = 0f
         tts?.stop()
     }
 
@@ -258,7 +279,7 @@ actual class PlatformAudioController(
         onComplete: () -> Unit,
     ): Result<Unit> = runCatching {
         val engine = tts
-        check(engine != null && ttsReady) { "Device Text-to-Speech is still warming up or unavailable." }
+        check(engine != null && ttsReady) { "Device voice is warming up — try again in a second." }
         val utteranceId = "sauti_${System.currentTimeMillis()}"
         engine.setOnUtteranceProgressListener(
             object : UtteranceProgressListener() {
@@ -273,6 +294,40 @@ actual class PlatformAudioController(
             },
         )
         engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+    }
+
+    actual fun synthesizeLocalTtsWav(text: String): Result<WavData> = runCatching {
+        val engine = tts
+        check(engine != null && ttsReady) { "Device voice is still initializing." }
+        val outFile = File(context.cacheDir, "sauti_tts_${System.currentTimeMillis()}.wav")
+        val latch = CountDownLatch(1)
+        val utteranceId = "sauti_file_${System.currentTimeMillis()}"
+        var succeeded = false
+        engine.setOnUtteranceProgressListener(
+            object : UtteranceProgressListener() {
+                override fun onStart(id: String?) {}
+                override fun onDone(id: String?) {
+                    if (id == utteranceId) {
+                        succeeded = true
+                        latch.countDown()
+                    }
+                }
+                @Deprecated("Deprecated in Java")
+                override fun onError(id: String?) {
+                    if (id == utteranceId) latch.countDown()
+                }
+            },
+        )
+        try {
+            engine.synthesizeToFile(text, null, outFile, utteranceId)
+            latch.await(10, TimeUnit.SECONDS)
+            check(succeeded && outFile.exists() && outFile.length() > 44) {
+                "Could not render voice audio on device."
+            }
+            WavCodec.decodeWav(outFile.readBytes())
+        } finally {
+            outFile.delete()
+        }
     }
 
     actual fun shareAudio(fileName: String, wavBytes: ByteArray): ShareResult {
@@ -292,13 +347,13 @@ actual class PlatformAudioController(
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            val chooser = Intent.createChooser(intent, "Send clean voice clip via...").apply {
+            val chooser = Intent.createChooser(intent, "Share voice note").apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(chooser)
             ShareResult(
                 success = true,
-                message = "Opened Share Sheet — choose WhatsApp, Telegram, or Files.",
+                message = "Choose WhatsApp, Telegram, or any app to send.",
             )
         }.getOrElse { err ->
             ShareResult(success = false, message = err.message ?: "Unable to share audio file.")
@@ -309,6 +364,20 @@ actual class PlatformAudioController(
         stopPlayback()
         tts?.shutdown()
         tts = null
+    }
+
+    private fun computeChunkLevel(buffer: ByteArray, length: Int): Float {
+        val sampleCount = length / 2
+        if (sampleCount <= 0) return 0f
+        var sumSq = 0.0
+        for (i in 0 until sampleCount) {
+            val lo = buffer[i * 2].toInt() and 0xFF
+            val hi = buffer[i * 2 + 1].toInt()
+            val sample = ((hi shl 8) or lo).toDouble() / 32_768.0
+            sumSq += sample * sample
+        }
+        val rms = sqrt(sumSq / sampleCount).toFloat()
+        return (rms * 5.5f).coerceIn(0f, 1f)
     }
 
     private companion object {

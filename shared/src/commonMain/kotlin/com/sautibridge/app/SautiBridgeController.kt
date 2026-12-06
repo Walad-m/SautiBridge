@@ -1,5 +1,6 @@
 package com.sautibridge.app
 
+import com.sautibridge.app.ai.FishAudioClient
 import com.sautibridge.app.ai.GeminiClient
 import com.sautibridge.app.audio.CleanResult
 import com.sautibridge.app.audio.SpeechBlockCleaner
@@ -13,41 +14,54 @@ import com.sautibridge.app.model.CleaningSettings
 import com.sautibridge.app.model.PhraseCategory
 import com.sautibridge.app.model.QuickPhrase
 import com.sautibridge.app.model.TakeAnalysis
-import com.sautibridge.app.model.TimeRangeMs
 import com.sautibridge.app.model.VoiceProfile
 import com.sautibridge.app.model.VoiceSource
 import com.sautibridge.app.platform.PlatformAudioController
 import com.sautibridge.app.platform.PlatformStorage
 import com.sautibridge.app.platform.createPlatformHttpClient
+import com.sautibridge.app.platform.currentEpochMs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class AppTab(val title: String) {
-    VOICE_STUDIO("Voice Studio"),
-    CALL_DECK("Call Deck"),
-    VOICE_BANK("Voice Bank"),
-    PROFILE("Voice Profile"),
+    VOICE_NOTES("Voice Notes"),
+    CALLS("Calls"),
+    MY_VOICE("My Voice"),
+}
+
+enum class RecordingTarget {
+    NONE,
+    VOICE_NOTE,
+    PERSONAL_SAMPLE,
+    CALL_WHISPER,
+    PHRASE_TILE,
 }
 
 data class SautiUiState(
-    val activeTab: AppTab = AppTab.VOICE_STUDIO,
+    val activeTab: AppTab = AppTab.VOICE_NOTES,
     val isRecording: Boolean = false,
+    val recordingTarget: RecordingTarget = RecordingTarget.NONE,
     val recordingTargetPhraseId: String? = null,
+    val recordingElapsedMs: Long = 0L,
     val rawTake: WavData? = null,
     val cleanResult: CleanResult? = null,
     val cleanedWavBytes: ByteArray? = null,
+    val playingOriginalPreview: Boolean = false,
     val activeSource: VoiceSource = VoiceSource.RECORDED_CLEANED,
     val draftTitle: String = "",
     val draftTranscript: String = "",
     val takeAnalysis: TakeAnalysis? = null,
-    val appliedFalseStartCuts: Boolean = false,
-    val isAnalyzingTake: Boolean = false,
+    val isRebuildingVoice: Boolean = false,
     val ttsDraftText: String = "",
     val isGeneratingSpeech: Boolean = false,
     val callDeckInput: String = "",
@@ -58,23 +72,27 @@ data class SautiUiState(
     val recentCallLines: List<String> = emptyList(),
     val statusMessage: String? = null,
     val errorMessage: String? = null,
-    val isRegisteringVoiceClone: Boolean = false,
 )
 
 /**
- * Shared presentation controller driving all UI screens across Desktop and Android.
+ * Shared application controller orchestrating live audio capture, block cleanup,
+ * zero-shot voice cloning (Fish Audio), Gemini TTS/transcription, and platform playback.
  */
 class SautiBridgeController(
     val repository: VoiceBankRepository,
     private val audio: PlatformAudioController,
     private val gemini: GeminiClient,
+    private val fishAudio: FishAudioClient,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var timerJob: Job? = null
 
     private val _ui = MutableStateFlow(SautiUiState())
     val ui: StateFlow<SautiUiState> = _ui.asStateFlow()
 
-    // In-memory cache of TTS phrases synthesized during the current session for zero-lag replay.
+    val micLevel: StateFlow<Float> = audio.micLevel
+    val playbackProgress: StateFlow<Float> = audio.playbackProgress
+
     private val ttsPhraseCache = mutableMapOf<String, ByteArray>()
 
     val isDesktop: Boolean
@@ -82,13 +100,11 @@ class SautiBridgeController(
 
     init {
         refreshOutputDevices()
-        // Auto-load the offline demo take once if no recording is loaded yet so Studio isn't blank.
-        loadDemoStammeredTake(silentStatus = true)
     }
 
     fun selectTab(tab: AppTab) {
         _ui.update { it.copy(activeTab = tab, errorMessage = null) }
-        if (tab == AppTab.CALL_DECK) {
+        if (tab == AppTab.CALLS) {
             refreshOutputDevices()
         }
     }
@@ -114,84 +130,138 @@ class SautiBridgeController(
     fun selectOutputDevice(deviceId: String) {
         repository.updateSettings { it.copy(preferredOutputDeviceId = deviceId) }
         val name = _ui.value.outputDevices.firstOrNull { it.id == deviceId }?.name ?: "Selected output"
-        _ui.update { it.copy(statusMessage = "Call & playback audio routed to: $name", errorMessage = null) }
+        _ui.update { it.copy(statusMessage = "Audio output set to $name", errorMessage = null) }
     }
 
+    fun activeVoiceEngineLabel(settings: AppSettings): String = when {
+        settings.fishAudioApiKey.isNotBlank() &&
+            (settings.voiceProfile.fishReferenceId.isNotBlank() || settings.voiceProfile.personalSampleFile.isNotBlank()) ->
+            "Your Cloned Voice"
+        settings.fishAudioApiKey.isNotBlank() -> "Fish Audio Voice"
+        settings.geminiApiKey.isNotBlank() -> "Natural AI Voice"
+        else -> "Device Voice"
+    }
+
+    // --- Recording Controls ---
+
     fun toggleStudioRecording() {
-        if (_ui.value.isRecording) {
+        if (_ui.value.isRecording && _ui.value.recordingTarget == RecordingTarget.VOICE_NOTE) {
             finishStudioRecording()
-        } else {
-            beginRecording(targetPhraseId = null)
+        } else if (!_ui.value.isRecording) {
+            beginRecording(RecordingTarget.VOICE_NOTE, null)
+        }
+    }
+
+    fun toggleCallWhisperRecording() {
+        if (_ui.value.isRecording && _ui.value.recordingTarget == RecordingTarget.CALL_WHISPER) {
+            finishCallWhisperRecording()
+        } else if (!_ui.value.isRecording) {
+            beginRecording(RecordingTarget.CALL_WHISPER, null)
+        }
+    }
+
+    fun togglePersonalSampleRecording() {
+        if (_ui.value.isRecording && _ui.value.recordingTarget == RecordingTarget.PERSONAL_SAMPLE) {
+            finishPersonalSampleRecording()
+        } else if (!_ui.value.isRecording) {
+            beginRecording(RecordingTarget.PERSONAL_SAMPLE, null)
         }
     }
 
     fun togglePhraseVoiceRecording(phraseId: String) {
-        if (_ui.value.isRecording && _ui.value.recordingTargetPhraseId == phraseId) {
+        if (_ui.value.isRecording &&
+            _ui.value.recordingTarget == RecordingTarget.PHRASE_TILE &&
+            _ui.value.recordingTargetPhraseId == phraseId
+        ) {
             finishPhraseRecording(phraseId)
         } else if (!_ui.value.isRecording) {
-            beginRecording(targetPhraseId = phraseId)
+            beginRecording(RecordingTarget.PHRASE_TILE, phraseId)
         }
     }
 
-    private fun beginRecording(targetPhraseId: String?) {
+    private fun beginRecording(target: RecordingTarget, phraseId: String?) {
         if (!audio.hasRecordPermission()) {
             audio.requestRecordPermission { granted ->
                 if (granted) {
-                    startCaptureNow(targetPhraseId)
+                    startCaptureNow(target, phraseId)
                 } else {
-                    _ui.update { it.copy(errorMessage = "Microphone permission is needed to record your voice.") }
+                    _ui.update { it.copy(errorMessage = "Please allow microphone access to record your voice.") }
                 }
             }
         } else {
-            startCaptureNow(targetPhraseId)
+            startCaptureNow(target, phraseId)
         }
     }
 
-    private fun startCaptureNow(targetPhraseId: String?) {
+    private fun startCaptureNow(target: RecordingTarget, phraseId: String?) {
         audio.stopPlayback()
         audio.startRecording()
             .onSuccess {
+                val startedAt = currentEpochMs()
                 _ui.update {
                     it.copy(
                         isRecording = true,
-                        recordingTargetPhraseId = targetPhraseId,
+                        recordingTarget = target,
+                        recordingTargetPhraseId = phraseId,
+                        recordingElapsedMs = 0L,
                         isSpeaking = false,
                         errorMessage = null,
-                        statusMessage = if (targetPhraseId == null) {
-                            "Recording... Take all the time you need. Blocks & pauses will be cleaned automatically."
-                        } else {
-                            "Recording phrase in your real voice... Tap Stop when done."
-                        },
+                        statusMessage = null,
                     )
+                }
+                timerJob?.cancel()
+                timerJob = scope.launch {
+                    while (isActive) {
+                        delay(100)
+                        _ui.update { it.copy(recordingElapsedMs = currentEpochMs() - startedAt) }
+                    }
                 }
             }
             .onFailure { err ->
                 _ui.update {
                     it.copy(
                         isRecording = false,
+                        recordingTarget = RecordingTarget.NONE,
                         recordingTargetPhraseId = null,
-                        errorMessage = err.message ?: "Unable to open microphone.",
+                        errorMessage = err.message ?: "Could not access microphone.",
                     )
                 }
             }
     }
 
+    private fun stopTimer() {
+        timerJob?.cancel()
+        timerJob = null
+    }
+
     private fun finishStudioRecording() {
+        stopTimer()
         audio.stopRecording()
             .onSuccess { wav ->
+                if (wav.durationMs < 250L) {
+                    _ui.update {
+                        it.copy(
+                            isRecording = false,
+                            recordingTarget = RecordingTarget.NONE,
+                            errorMessage = "Recording was too short. Tap record and speak at your own pace.",
+                        )
+                    }
+                    return
+                }
                 val settings = repository.settings.value.cleaningSettings
                 val result = SpeechBlockCleaner.clean(wav, settings)
                 val bytes = WavCodec.encodePcm16Mono(result.cleanedWav.samples, result.cleanedWav.sampleRate)
                 _ui.update {
                     it.copy(
                         isRecording = false,
-                        recordingTargetPhraseId = null,
+                        recordingTarget = RecordingTarget.NONE,
                         rawTake = wav,
                         cleanResult = result,
                         cleanedWavBytes = bytes,
+                        playingOriginalPreview = false,
                         activeSource = VoiceSource.RECORDED_CLEANED,
+                        draftTitle = "Voice Note",
                         takeAnalysis = null,
-                        appliedFalseStartCuts = false,
                         statusMessage = buildCleanSummary(result),
                         errorMessage = null,
                     )
@@ -201,22 +271,97 @@ class SautiBridgeController(
                 _ui.update {
                     it.copy(
                         isRecording = false,
-                        recordingTargetPhraseId = null,
+                        recordingTarget = RecordingTarget.NONE,
                         errorMessage = err.message ?: "Recording failed.",
                     )
                 }
             }
     }
 
-    private fun finishPhraseRecording(phraseId: String) {
+    private fun finishCallWhisperRecording() {
+        stopTimer()
         audio.stopRecording()
             .onSuccess { wav ->
-                val settings = repository.settings.value.cleaningSettings
-                val result = SpeechBlockCleaner.clean(wav, settings)
+                val settings = repository.settings.value
+                val cleaned = SpeechBlockCleaner.clean(wav, settings.cleaningSettings)
+                val cleanedBytes = WavCodec.encodePcm16Mono(cleaned.cleanedWav.samples, cleaned.cleanedWav.sampleRate)
+                _ui.update {
+                    it.copy(
+                        isRecording = false,
+                        recordingTarget = RecordingTarget.NONE,
+                    )
+                }
+                // If Gemini is available, transcribe whisper/speech and speak fluently; otherwise play cleaned real voice!
+                if (settings.geminiApiKey.isNotBlank()) {
+                    _ui.update { it.copy(isProcessingCallLine = true) }
+                    scope.launch {
+                        gemini.analyzeTakeForFalseStarts(cleanedBytes, settings.geminiApiKey)
+                            .onSuccess { analysis ->
+                                val spoken = analysis.cleanText.ifBlank { analysis.transcript }.trim()
+                                _ui.update { it.copy(isProcessingCallLine = false) }
+                                if (spoken.isNotEmpty()) {
+                                    speakTextToCallDevice(spoken, cacheKey = null, label = spoken)
+                                } else {
+                                    playBytes(cleanedBytes, "Cleaned voice")
+                                }
+                            }
+                            .onFailure {
+                                _ui.update { it.copy(isProcessingCallLine = false) }
+                                playBytes(cleanedBytes, "Cleaned voice")
+                            }
+                    }
+                } else {
+                    playBytes(cleanedBytes, "Cleaned voice")
+                }
+            }
+            .onFailure { err ->
+                _ui.update {
+                    it.copy(
+                        isRecording = false,
+                        recordingTarget = RecordingTarget.NONE,
+                        errorMessage = err.message ?: "Recording failed.",
+                    )
+                }
+            }
+    }
+
+    private fun finishPersonalSampleRecording() {
+        stopTimer()
+        audio.stopRecording()
+            .onSuccess { wav ->
+                val cleaned = SpeechBlockCleaner.clean(wav, repository.settings.value.cleaningSettings)
+                val bytes = WavCodec.encodePcm16Mono(cleaned.cleanedWav.samples, cleaned.cleanedWav.sampleRate)
+                val transcript = repository.settings.value.voiceProfile.personalSampleTranscript
+                repository.savePersonalVoiceSample(bytes, transcript)
+                _ui.update {
+                    it.copy(
+                        isRecording = false,
+                        recordingTarget = RecordingTarget.NONE,
+                        statusMessage = "Personal voice sample saved (${cleaned.cleanedWav.durationMs / 1000.0}s).",
+                        errorMessage = null,
+                    )
+                }
+            }
+            .onFailure { err ->
+                _ui.update {
+                    it.copy(
+                        isRecording = false,
+                        recordingTarget = RecordingTarget.NONE,
+                        errorMessage = err.message ?: "Could not save voice sample.",
+                    )
+                }
+            }
+    }
+
+    private fun finishPhraseRecording(phraseId: String) {
+        stopTimer()
+        audio.stopRecording()
+            .onSuccess { wav ->
+                val result = SpeechBlockCleaner.clean(wav, repository.settings.value.cleaningSettings)
                 val bytes = WavCodec.encodePcm16Mono(result.cleanedWav.samples, result.cleanedWav.sampleRate)
                 val phrase = repository.phrases.value.firstOrNull { it.id == phraseId }
                 val saved = repository.saveClip(
-                    title = phrase?.label ?: "Quick Call Clip",
+                    title = phrase?.label ?: "Call Phrase",
                     transcript = phrase?.spokenText.orEmpty(),
                     wavBytes = bytes,
                     durationMs = result.cleanedWav.durationMs,
@@ -228,8 +373,9 @@ class SautiBridgeController(
                 _ui.update {
                     it.copy(
                         isRecording = false,
+                        recordingTarget = RecordingTarget.NONE,
                         recordingTargetPhraseId = null,
-                        statusMessage = "Saved your real voice for \"${saved.title}\" (${saved.durationMs} ms).",
+                        statusMessage = "Saved your real voice for \"${saved.title}\".",
                         errorMessage = null,
                     )
                 }
@@ -238,6 +384,7 @@ class SautiBridgeController(
                 _ui.update {
                     it.copy(
                         isRecording = false,
+                        recordingTarget = RecordingTarget.NONE,
                         recordingTargetPhraseId = null,
                         errorMessage = err.message ?: "Phrase recording failed.",
                     )
@@ -245,23 +392,25 @@ class SautiBridgeController(
             }
     }
 
-    fun loadDemoStammeredTake(silentStatus: Boolean = false) {
-        val wav = WavCodec.generateDemoStammeredTake()
-        val settings = repository.settings.value.cleaningSettings
-        val result = SpeechBlockCleaner.clean(wav, settings)
+    // --- Voice Notes & Smooth Re-voicing ---
+
+    fun loadAudioTake(
+        wav: WavData,
+        title: String = "Voice Note",
+        transcript: String = "",
+    ) {
+        val result = SpeechBlockCleaner.clean(wav, repository.settings.value.cleaningSettings)
         val bytes = WavCodec.encodePcm16Mono(result.cleanedWav.samples, result.cleanedWav.sampleRate)
         _ui.update {
             it.copy(
                 rawTake = wav,
                 cleanResult = result,
                 cleanedWavBytes = bytes,
-                activeSource = VoiceSource.DEMO_SAMPLE,
-                draftTitle = "Demo Greeting Take",
-                draftTranscript = "Good morning, my name is Chidi, calling about the meeting.",
+                playingOriginalPreview = false,
+                activeSource = VoiceSource.RECORDED_CLEANED,
+                draftTitle = title,
+                draftTranscript = transcript,
                 takeAnalysis = null,
-                appliedFalseStartCuts = false,
-                statusMessage = if (silentStatus) null else buildCleanSummary(result),
-                errorMessage = null,
             )
         }
     }
@@ -271,110 +420,105 @@ class SautiBridgeController(
         recleanCurrentTake()
     }
 
-    fun recleanCurrentTake(customCuts: List<TimeRangeMs>? = null) {
+    private fun recleanCurrentTake() {
         val raw = _ui.value.rawTake ?: return
-        val settings = repository.settings.value.cleaningSettings
-        val cuts = customCuts ?: if (_ui.value.appliedFalseStartCuts) {
-            _ui.value.takeAnalysis?.suggestedCutRangesMs.orEmpty()
-        } else {
-            emptyList()
-        }
-        val result = SpeechBlockCleaner.clean(raw, settings, cuts)
+        val result = SpeechBlockCleaner.clean(raw, repository.settings.value.cleaningSettings)
         val bytes = WavCodec.encodePcm16Mono(result.cleanedWav.samples, result.cleanedWav.sampleRate)
-        _ui.update {
-            it.copy(
-                cleanResult = result,
-                cleanedWavBytes = bytes,
-            )
-        }
+        _ui.update { it.copy(cleanResult = result, cleanedWavBytes = bytes) }
     }
 
-    fun analyzeTakeWithGemini() {
+    /**
+     * Converts a whispered or stammered recording into fluent natural speech by transcribing
+     * intent with Gemini and re-voicing with Fish Audio (cloned voice) or Gemini TTS.
+     */
+    fun rebuildTakeInSmoothVoice() {
         val raw = _ui.value.rawTake ?: return
-        val apiKey = repository.settings.value.geminiApiKey
-        if (apiKey.isBlank()) {
+        val settings = repository.settings.value
+        if (settings.geminiApiKey.isBlank()) {
             _ui.update {
-                it.copy(
-                    errorMessage = "Enter a Gemini API key in Voice Profile to run AI false-start detection. " +
-                        "Offline block-silence cleanup is already active.",
-                )
+                it.copy(errorMessage = "Add your free Gemini API key in My Voice to turn whispers or blocks into smooth speech.")
             }
             return
         }
         val rawBytes = WavCodec.encodePcm16Mono(raw.samples, raw.sampleRate)
-        _ui.update { it.copy(isAnalyzingTake = true, errorMessage = null) }
+        _ui.update { it.copy(isRebuildingVoice = true, errorMessage = null) }
         scope.launch {
-            gemini.analyzeTakeForFalseStarts(rawBytes, apiKey)
+            gemini.analyzeTakeForFalseStarts(rawBytes, settings.geminiApiKey)
                 .onSuccess { analysis ->
-                    _ui.update {
-                        it.copy(
-                            isAnalyzingTake = false,
-                            takeAnalysis = analysis,
-                            draftTranscript = analysis.cleanText.ifBlank { analysis.transcript },
-                            statusMessage = if (analysis.suggestedCutRangesMs.isNotEmpty()) {
-                                "Gemini found ${analysis.suggestedCutRangesMs.size} false-start segment(s) you can trim."
-                            } else {
-                                "Transcript ready (${analysis.detectedLanguage})."
-                            },
-                        )
+                    val cleanPhrase = analysis.cleanText.ifBlank { analysis.transcript }.trim()
+                    if (cleanPhrase.isEmpty()) {
+                        _ui.update {
+                            it.copy(
+                                isRebuildingVoice = false,
+                                errorMessage = "Could not hear clear words — try speaking or whispering slightly closer to the mic.",
+                            )
+                        }
+                        return@onSuccess
                     }
+                    synthesizeBestVoice(cleanPhrase)
+                        .onSuccess { (wav, source) ->
+                            val cleaned = SpeechBlockCleaner.clean(
+                                wav,
+                                settings.cleaningSettings.copy(minSilenceToTrimMs = 800),
+                            )
+                            val bytes = WavCodec.encodePcm16Mono(cleaned.cleanedWav.samples, cleaned.cleanedWav.sampleRate)
+                            _ui.update {
+                                it.copy(
+                                    isRebuildingVoice = false,
+                                    takeAnalysis = analysis,
+                                    cleanResult = cleaned,
+                                    cleanedWavBytes = bytes,
+                                    activeSource = source,
+                                    draftTitle = cleanPhrase.take(28),
+                                    draftTranscript = cleanPhrase,
+                                    playingOriginalPreview = false,
+                                    statusMessage = "Smooth voice note ready to play or share.",
+                                )
+                            }
+                        }
+                        .onFailure { err ->
+                            _ui.update {
+                                it.copy(
+                                    isRebuildingVoice = false,
+                                    takeAnalysis = analysis,
+                                    draftTranscript = cleanPhrase,
+                                    errorMessage = err.message ?: "Could not synthesize smooth voice.",
+                                )
+                            }
+                        }
                 }
                 .onFailure { err ->
                     _ui.update {
                         it.copy(
-                            isAnalyzingTake = false,
-                            errorMessage = err.message ?: "Gemini analysis failed.",
+                            isRebuildingVoice = false,
+                            errorMessage = err.message ?: "Could not analyze recording.",
                         )
                     }
                 }
         }
-    }
-
-    fun toggleApplyFalseStartCuts() {
-        val next = !_ui.value.appliedFalseStartCuts
-        _ui.update { it.copy(appliedFalseStartCuts = next) }
-        recleanCurrentTake()
     }
 
     fun updateTtsDraftText(text: String) {
         _ui.update { it.copy(ttsDraftText = text) }
     }
 
-    fun updateDraftMetadata(title: String, transcript: String) {
-        _ui.update { it.copy(draftTitle = title, draftTranscript = transcript) }
+    fun updateDraftTitle(title: String) {
+        _ui.update { it.copy(draftTitle = title) }
     }
 
     fun generateVoiceNoteFromText() {
         val text = _ui.value.ttsDraftText.trim()
         if (text.isEmpty()) {
-            _ui.update { it.copy(errorMessage = "Type what you want the voice note to say first.") }
+            _ui.update { it.copy(errorMessage = "Type what you want to say first.") }
             return
         }
-        val settings = repository.settings.value
-        if (settings.geminiApiKey.isBlank()) {
-            // Zero-key fallback: speak via OS TTS so user still gets immediate feedback.
-            audio.speakFallbackTts(text, settings.preferredOutputDeviceId)
-                .onSuccess {
-                    _ui.update {
-                        it.copy(
-                            statusMessage = "Offline preview via device TTS. Add a Gemini API key in Voice Profile to generate shareable natural .wav voice notes.",
-                            errorMessage = null,
-                        )
-                    }
-                }
-                .onFailure { err ->
-                    _ui.update { it.copy(errorMessage = err.message) }
-                }
-            return
-        }
-
         _ui.update { it.copy(isGeneratingSpeech = true, errorMessage = null) }
         scope.launch {
-            gemini.generateSpeech(text, settings.voiceProfile, settings.geminiApiKey)
-                .onSuccess { wav ->
+            synthesizeBestVoice(text)
+                .onSuccess { (wav, source) ->
                     val cleaned = SpeechBlockCleaner.clean(
                         wav,
-                        settings.cleaningSettings.copy(minSilenceToTrimMs = 700, normalizeAudio = true),
+                        repository.settings.value.cleaningSettings.copy(minSilenceToTrimMs = 800),
                     )
                     val bytes = WavCodec.encodePcm16Mono(cleaned.cleanedWav.samples, cleaned.cleanedWav.sampleRate)
                     _ui.update {
@@ -383,12 +527,12 @@ class SautiBridgeController(
                             rawTake = wav,
                             cleanResult = cleaned,
                             cleanedWavBytes = bytes,
-                            activeSource = VoiceSource.GEMINI_TTS,
+                            activeSource = source,
                             draftTitle = text.take(28),
                             draftTranscript = text,
                             takeAnalysis = null,
-                            appliedFalseStartCuts = false,
-                            statusMessage = "Generated voice note (${cleaned.cleanedWav.durationMs} ms). Ready to play or share to WhatsApp!",
+                            playingOriginalPreview = false,
+                            statusMessage = "Voice note ready — preview or share to WhatsApp.",
                         )
                     }
                 }
@@ -396,21 +540,29 @@ class SautiBridgeController(
                     _ui.update {
                         it.copy(
                             isGeneratingSpeech = false,
-                            errorMessage = err.message ?: "Voice generation failed.",
+                            errorMessage = err.message ?: "Could not generate voice note.",
                         )
                     }
                 }
         }
     }
 
-    fun playRawTake() {
-        val raw = _ui.value.rawTake ?: return
-        playBytes(WavCodec.encodePcm16Mono(raw.samples, raw.sampleRate), "Original take")
+    fun togglePreviewMode(playOriginal: Boolean) {
+        _ui.update { it.copy(playingOriginalPreview = playOriginal) }
     }
 
-    fun playCleanedTake() {
-        val bytes = _ui.value.cleanedWavBytes ?: return
-        playBytes(bytes, "Cleaned take")
+    fun togglePlayCurrentNote() {
+        if (_ui.value.isSpeaking) {
+            stopPlayback()
+            return
+        }
+        if (_ui.value.playingOriginalPreview) {
+            val raw = _ui.value.rawTake ?: return
+            playBytes(WavCodec.encodePcm16Mono(raw.samples, raw.sampleRate), "Original")
+        } else {
+            val bytes = _ui.value.cleanedWavBytes ?: return
+            playBytes(bytes, _ui.value.draftTitle.ifBlank { "Voice Note" })
+        }
     }
 
     fun stopPlayback() {
@@ -418,11 +570,11 @@ class SautiBridgeController(
         _ui.update { it.copy(isSpeaking = false, speakingLabel = "") }
     }
 
-    fun saveCurrentTakeToVoiceBank(pinToCallDeck: Boolean) {
+    fun saveCurrentTakeToLibrary(pinToCallDeck: Boolean) {
         val bytes = _ui.value.cleanedWavBytes ?: return
         val wav = _ui.value.cleanResult?.cleanedWav ?: return
         val saved = repository.saveClip(
-            title = _ui.value.draftTitle.ifBlank { "Voice Note ${wav.durationMs / 1000}s" },
+            title = _ui.value.draftTitle.ifBlank { "Voice Note" },
             transcript = _ui.value.draftTranscript,
             wavBytes = bytes,
             durationMs = wav.durationMs,
@@ -433,9 +585,9 @@ class SautiBridgeController(
         _ui.update {
             it.copy(
                 statusMessage = if (pinToCallDeck) {
-                    "Saved \"${saved.title}\" to Voice Bank & pinned to Call Deck!"
+                    "Saved \"${saved.title}\" and pinned to Calls."
                 } else {
-                    "Saved \"${saved.title}\" to Voice Bank."
+                    "Saved \"${saved.title}\" to My Voice."
                 },
                 errorMessage = null,
             )
@@ -448,16 +600,15 @@ class SautiBridgeController(
             .lowercase()
             .replace(Regex("[^a-z0-9]+"), "_")
             .trim('_')
-            .ifEmpty { "sautibridge_voice_note" }
+            .ifEmpty { "voice_note" }
         val outcome = audio.shareAudio("$safeTitle.wav", bytes)
         _ui.update {
-            if (outcome.success) {
-                it.copy(statusMessage = outcome.message, errorMessage = null)
-            } else {
-                it.copy(errorMessage = outcome.message)
-            }
+            if (outcome.success) it.copy(statusMessage = outcome.message, errorMessage = null)
+            else it.copy(errorMessage = outcome.message)
         }
     }
+
+    // --- Calls ---
 
     fun updateCallDeckInput(text: String) {
         _ui.update { it.copy(callDeckInput = text) }
@@ -469,24 +620,22 @@ class SautiBridgeController(
             val clip = repository.clips.value.firstOrNull { it.id == linkedId }
             val clipBytes = clip?.let { repository.loadClipBytes(it) }
             if (clipBytes != null) {
-                playBytes(clipBytes, "Real voice: ${phrase.label}")
+                playBytes(clipBytes, phrase.label)
                 recordRecentCallLine(phrase.spokenText)
                 return
             }
         }
-
         val cachedBytes = ttsPhraseCache[phrase.spokenText]
         if (cachedBytes != null) {
             playBytes(cachedBytes, phrase.label)
             recordRecentCallLine(phrase.spokenText)
             return
         }
-
         speakTextToCallDevice(phrase.spokenText, cacheKey = phrase.spokenText, label = phrase.label)
     }
 
     fun handleHotkeyDigit(digit: Int) {
-        if (_ui.value.activeTab != AppTab.CALL_DECK) return
+        if (_ui.value.activeTab != AppTab.CALLS) return
         val phrase = repository.phrases.value.firstOrNull { it.hotkeyDigit == digit } ?: return
         triggerQuickPhrase(phrase)
     }
@@ -494,14 +643,13 @@ class SautiBridgeController(
     fun speakCallDeckInput(expandShorthand: Boolean) {
         val rawText = _ui.value.callDeckInput.trim()
         if (rawText.isEmpty()) return
-
-        val settings = repository.settings.value
         if (!expandShorthand) {
             _ui.update { it.copy(callDeckInput = "") }
             speakTextToCallDevice(rawText, cacheKey = null, label = rawText)
             return
         }
 
+        val settings = repository.settings.value
         _ui.update { it.copy(isProcessingCallLine = true, errorMessage = null) }
         scope.launch {
             gemini.expandShorthandForCall(rawText, settings.voiceProfile, settings.geminiApiKey)
@@ -513,49 +661,7 @@ class SautiBridgeController(
                     _ui.update {
                         it.copy(
                             isProcessingCallLine = false,
-                            errorMessage = err.message ?: "Could not expand call note.",
-                        )
-                    }
-                }
-        }
-    }
-
-    private fun speakTextToCallDevice(text: String, cacheKey: String?, label: String) {
-        val settings = repository.settings.value
-        recordRecentCallLine(text)
-
-        if (settings.geminiApiKey.isBlank()) {
-            _ui.update { it.copy(isSpeaking = true, speakingLabel = label, errorMessage = null) }
-            audio.speakFallbackTts(text, settings.preferredOutputDeviceId) {
-                _ui.update { it.copy(isSpeaking = false, speakingLabel = "") }
-            }.onFailure { err ->
-                _ui.update {
-                    it.copy(
-                        isSpeaking = false,
-                        speakingLabel = "",
-                        errorMessage = err.message ?: "Device TTS unavailable.",
-                    )
-                }
-            }
-            return
-        }
-
-        _ui.update { it.copy(isProcessingCallLine = true, errorMessage = null) }
-        scope.launch {
-            gemini.generateSpeech(text, settings.voiceProfile, settings.geminiApiKey)
-                .onSuccess { wav ->
-                    val bytes = WavCodec.encodePcm16Mono(wav.samples, wav.sampleRate)
-                    if (cacheKey != null) {
-                        ttsPhraseCache[cacheKey] = bytes
-                    }
-                    _ui.update { it.copy(isProcessingCallLine = false) }
-                    playBytes(bytes, label)
-                }
-                .onFailure { err ->
-                    _ui.update {
-                        it.copy(
-                            isProcessingCallLine = false,
-                            errorMessage = err.message ?: "Call TTS failed.",
+                            errorMessage = err.message ?: "Could not polish phrase.",
                         )
                     }
                 }
@@ -565,15 +671,32 @@ class SautiBridgeController(
     fun addCustomQuickPhrase(label: String, spokenText: String, category: PhraseCategory) {
         if (spokenText.isBlank()) return
         repository.addPhrase(label = label, spokenText = spokenText, category = category)
-        _ui.update { it.copy(statusMessage = "Added phrase to Call Deck.", errorMessage = null) }
+        _ui.update { it.copy(statusMessage = "Added phrase to Calls.", errorMessage = null) }
+    }
+
+    // --- My Voice & Library ---
+
+    fun playPersonalVoiceSample() {
+        val bytes = repository.loadPersonalVoiceSample()
+        if (bytes == null) {
+            _ui.update { it.copy(errorMessage = "Record a short 10-second voice sample first.") }
+            return
+        }
+        playBytes(bytes, "My Voice Sample")
+    }
+
+    fun auditionMyVoice() {
+        val name = repository.settings.value.voiceProfile.speakerName.trim()
+        val line = if (name.isNotEmpty()) {
+            "Hello, this is $name speaking calmly and clearly."
+        } else {
+            "Hello, thank you for taking my call. I'm speaking calmly and clearly."
+        }
+        speakTextToCallDevice(line, cacheKey = null, label = "Voice Preview")
     }
 
     fun playClip(clip: AudioClip) {
-        val bytes = repository.loadClipBytes(clip)
-        if (bytes == null) {
-            _ui.update { it.copy(errorMessage = "Audio file missing for ${clip.title}") }
-            return
-        }
+        val bytes = repository.loadClipBytes(clip) ?: return
         playBytes(bytes, clip.title)
     }
 
@@ -589,7 +712,7 @@ class SautiBridgeController(
     fun pinClipToCallDeck(clip: AudioClip) {
         val existing = repository.phrases.value.firstOrNull { it.linkedClipId == clip.id }
         if (existing != null) {
-            _ui.update { it.copy(statusMessage = "Already linked to Call Deck tile \"${existing.label}\".") }
+            _ui.update { it.copy(statusMessage = "Already on Calls as \"${existing.label}\".") }
             return
         }
         repository.toggleClipPinned(clip.id)
@@ -599,7 +722,7 @@ class SautiBridgeController(
             category = PhraseCategory.CUSTOM,
             linkedClipId = clip.id,
         )
-        _ui.update { it.copy(statusMessage = "Pinned \"${clip.title}\" (real voice) to Call Deck!") }
+        _ui.update { it.copy(statusMessage = "Pinned \"${clip.title}\" to Calls.") }
     }
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
@@ -612,34 +735,67 @@ class SautiBridgeController(
         repository.updateSettings { it.copy(voiceProfile = transform(it.voiceProfile)) }
     }
 
-    fun registerVoiceReplicationFromCurrentTake() {
-        val raw = _ui.value.rawTake
-        val apiKey = repository.settings.value.geminiApiKey
-        if (raw == null || apiKey.isBlank()) {
-            _ui.update {
-                it.copy(errorMessage = "Record a clear voice sample in Voice Studio and enter your Gemini API key first.")
+    // --- Synthesis Priority Router ---
+
+    private suspend fun synthesizeBestVoice(text: String): Result<Pair<WavData, VoiceSource>> {
+        val settings = repository.settings.value
+        val profile = settings.voiceProfile
+
+        // 1. Fish Audio Zero-Shot Cloned Voice (if API key configured)
+        if (settings.fishAudioApiKey.isNotBlank()) {
+            val sampleBytes = repository.loadPersonalVoiceSample()
+            val fishRes = fishAudio.synthesizeClonedVoice(
+                text = text,
+                apiKey = settings.fishAudioApiKey,
+                referenceAudioWav = sampleBytes,
+                referenceTranscript = profile.personalSampleTranscript,
+                referenceId = profile.fishReferenceId,
+            )
+            if (fishRes.isSuccess) {
+                return Result.success(fishRes.getOrThrow() to VoiceSource.CLONED_VOICE)
             }
-            return
+            if (settings.geminiApiKey.isBlank()) {
+                return Result.failure(fishRes.exceptionOrNull() ?: IllegalStateException("Fish Audio error"))
+            }
         }
-        val bytes = _ui.value.cleanedWavBytes ?: WavCodec.encodePcm16Mono(raw.samples, raw.sampleRate)
-        _ui.update { it.copy(isRegisteringVoiceClone = true, errorMessage = null) }
+
+        // 2. Gemini Flash TTS with regional cadence styling (if API key configured)
+        if (settings.geminiApiKey.isNotBlank()) {
+            val geminiRes = gemini.generateSpeech(text, profile, settings.geminiApiKey)
+            if (geminiRes.isSuccess) {
+                return Result.success(geminiRes.getOrThrow() to VoiceSource.GEMINI_TTS)
+            }
+            return Result.failure(geminiRes.exceptionOrNull() ?: IllegalStateException("Gemini TTS error"))
+        }
+
+        // 3. Offline local OS speech synthesis -> real WAV (works zero-key on Windows & Android!)
+        return withContext(Dispatchers.Default) {
+            audio.synthesizeLocalTtsWav(text).map { it to VoiceSource.GEMINI_TTS }
+        }
+    }
+
+    private fun speakTextToCallDevice(text: String, cacheKey: String?, label: String) {
+        recordRecentCallLine(text)
+        _ui.update { it.copy(isProcessingCallLine = true, errorMessage = null) }
         scope.launch {
-            gemini.registerReplicatedVoice(bytes, bytes, apiKey)
-                .onSuccess { voiceId ->
-                    updateVoiceProfile { it.copy(replicatedVoiceId = voiceId) }
-                    _ui.update {
-                        it.copy(
-                            isRegisteringVoiceClone = false,
-                            statusMessage = "Registered replicated voice ID: $voiceId",
-                        )
+            synthesizeBestVoice(text)
+                .onSuccess { (wav, _) ->
+                    val bytes = WavCodec.encodePcm16Mono(wav.samples, wav.sampleRate)
+                    if (cacheKey != null) {
+                        ttsPhraseCache[cacheKey] = bytes
                     }
+                    _ui.update { it.copy(isProcessingCallLine = false) }
+                    playBytes(bytes, label)
                 }
-                .onFailure { err ->
-                    _ui.update {
-                        it.copy(
-                            isRegisteringVoiceClone = false,
-                            errorMessage = err.message ?: "Voice replication registration failed.",
-                        )
+                .onFailure {
+                    _ui.update { it.copy(isProcessingCallLine = false) }
+                    // Final fallback direct TTS playback
+                    audio.speakFallbackTts(text, repository.settings.value.preferredOutputDeviceId) {
+                        _ui.update { st -> st.copy(isSpeaking = false, speakingLabel = "") }
+                    }.onSuccess {
+                        _ui.update { st -> st.copy(isSpeaking = true, speakingLabel = label) }
+                    }.onFailure { err ->
+                        _ui.update { st -> st.copy(errorMessage = err.message ?: "Unable to speak phrase.") }
                     }
                 }
         }
@@ -655,7 +811,7 @@ class SautiBridgeController(
                 it.copy(
                     isSpeaking = false,
                     speakingLabel = "",
-                    errorMessage = err.message ?: "Audio playback failed.",
+                    errorMessage = err.message ?: "Playback failed.",
                 )
             }
         }
@@ -663,7 +819,7 @@ class SautiBridgeController(
 
     private fun recordRecentCallLine(text: String) {
         _ui.update { state ->
-            val next = (listOf(text) + state.recentCallLines.filterNot { it == text }).take(6)
+            val next = (listOf(text) + state.recentCallLines.filterNot { it == text }).take(5)
             state.copy(recentCallLines = next)
         }
     }
@@ -672,21 +828,23 @@ class SautiBridgeController(
         val stats = result.stats
         val savedSec = (stats.savedMs / 100) / 10.0
         return if (stats.blocksTrimmedCount > 0) {
-            "Cleaned ${stats.blocksTrimmedCount} speech block(s) — trimmed ${savedSec}s of dead air while keeping natural pauses."
+            "Smoothed ${stats.blocksTrimmedCount} pause(s) — saved ${savedSec}s."
         } else {
-            "Audio normalized and ready (${stats.cleanedDurationMs / 1000.0}s)."
+            "Recording ready (${(stats.cleanedDurationMs / 100) / 10.0}s)."
         }
     }
 }
 
 /**
- * Factory creating a fully wired [SautiBridgeController] without leaking Ktor client types to app shells.
+ * Factory creating a fully wired [SautiBridgeController] without leaking HTTP client internals.
  */
 fun createSautiBridgeController(
     storage: PlatformStorage,
     audio: PlatformAudioController,
 ): SautiBridgeController {
-    val gemini = GeminiClient(createPlatformHttpClient())
+    val httpClient = createPlatformHttpClient()
+    val gemini = GeminiClient(httpClient)
+    val fishAudio = FishAudioClient(httpClient)
     val repository = VoiceBankRepository(storage)
-    return SautiBridgeController(repository, audio, gemini)
+    return SautiBridgeController(repository, audio, gemini, fishAudio)
 }

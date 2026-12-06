@@ -3,17 +3,18 @@ package com.sautibridge.app.model
 import kotlinx.serialization.Serializable
 
 /**
- * Origin of an audio clip stored in the user's personal voice bank.
+ * Origin of an audio clip stored in the user's personal voice library.
  */
 @Serializable
 enum class VoiceSource {
     RECORDED_CLEANED,
+    CLONED_VOICE,
     GEMINI_TTS,
     DEMO_SAMPLE,
 }
 
 /**
- * Category for quick-tap call deck phrases.
+ * Category for quick-tap call phrases.
  */
 @Serializable
 enum class PhraseCategory(val label: String) {
@@ -24,7 +25,7 @@ enum class PhraseCategory(val label: String) {
 }
 
 /**
- * Represents a segment in milliseconds, e.g., a detected speech block or false start.
+ * Represents a segment in milliseconds (e.g., a trimmed speech block or false start).
  */
 @Serializable
 data class TimeRangeMs(
@@ -47,7 +48,7 @@ data class CleaningSettings(
 )
 
 /**
- * Summary metrics and downsampled waveforms produced when cleaning a recording.
+ * Summary metrics and downsampled waveforms produced when smoothing a recording.
  */
 @Serializable
 data class CleaningStats(
@@ -63,7 +64,7 @@ data class CleaningStats(
 }
 
 /**
- * A saved audio clip inside the user's personal Voice Bank.
+ * A saved audio clip inside the user's personal Voice Library.
  */
 @Serializable
 data class AudioClip(
@@ -79,7 +80,7 @@ data class AudioClip(
 )
 
 /**
- * A quick-tap phrase tile for live calls (linked to either a real-voice clip or TTS playback).
+ * A quick-tap phrase tile for calls (linked to either a real-voice clip or synthesized voice).
  */
 @Serializable
 data class QuickPhrase(
@@ -92,19 +93,23 @@ data class QuickPhrase(
 )
 
 /**
- * Regional accent, pace, and Gemini voice preferences to match the speaker's identity over time.
+ * Voice identity settings including personal 10s voice sample, regional cadence, and cloning IDs.
  */
 @Serializable
 data class VoiceProfile(
-    val speakerName: String = "My Voice",
-    val accentStyle: String = "Warm West African English, clear and natural cadence",
+    val speakerName: String = "",
+    val accentStyle: String = "Warm, articulate West African English cadence, natural and unhurried",
     val speakingPace: String = "Calm, steady conversational pace",
     val geminiVoiceName: String = "Orus",
+    val fishReferenceId: String = "",
+    val personalSampleFile: String = "",
+    val personalSampleTranscript: String =
+        "Hello, I'm recording my voice calmly today so every call and message sounds clear and natural.",
     val replicatedVoiceId: String = "",
 )
 
 /**
- * Optional Gemini analysis of a recorded take for false starts and clean phrasing.
+ * AI transcription and false-start analysis of a recorded or whispered take.
  */
 @Serializable
 data class TakeAnalysis(
@@ -116,7 +121,7 @@ data class TakeAnalysis(
 )
 
 /**
- * Represents an audio playback device (e.g., speakers or a Virtual Mic cable on Desktop).
+ * Represents an audio playback device (speakers, headset, or virtual microphone cable).
  */
 @Serializable
 data class AudioOutputDevice(
@@ -126,11 +131,12 @@ data class AudioOutputDevice(
 )
 
 /**
- * Persistent application settings saved locally on each platform.
+ * Persistent application settings stored locally on the user's device.
  */
 @Serializable
 data class AppSettings(
     val geminiApiKey: String = "",
+    val fishAudioApiKey: String = "",
     val preferredOutputDeviceId: String = "",
     val voiceProfile: VoiceProfile = VoiceProfile(),
     val cleaningSettings: CleaningSettings = CleaningSettings(),
@@ -138,24 +144,24 @@ data class AppSettings(
 )
 
 /**
- * Preset cultural and regional accent profiles for Gemini TTS styling.
+ * Regional and global cadence presets so synthesized speech feels authentically yours.
  */
 object AccentPresets {
     val presets: List<Pair<String, String>> = listOf(
-        "Nigerian / West African" to "Warm, articulate West African English cadence, natural and unhurried",
-        "Kenyan / East African" to "Clear, poised East African English accent, warm and steady tone",
+        "West African" to "Warm, articulate West African English cadence, natural and unhurried",
+        "East African" to "Clear, poised East African English accent, warm and steady tone",
         "South African" to "Natural South African English inflection, confident and calm",
-        "Ghanaian English" to "Gentle, clear Ghanaian English tone with measured rhythm",
-        "French-Accented English" to "Clear Francophone-accented English, warm and deliberate",
-        "Neutral Global" to "Natural, conversational neutral English with calm pacing",
+        "Ghanaian" to "Gentle, clear Ghanaian English tone with measured rhythm",
+        "Francophone" to "Clear Francophone-accented English, warm and deliberate",
+        "Global Neutral" to "Natural, conversational neutral English with calm pacing",
     )
 
     val geminiVoices: List<Pair<String, String>> = listOf(
-        "Orus" to "Warm, grounded baritone",
-        "Kore" to "Clear, composed alto",
-        "Puck" to "Bright, conversational",
-        "Fenrir" to "Steady, resonant",
-        "Aoede" to "Smooth, expressive",
-        "Charon" to "Deep, calm",
+        "Orus" to "Warm baritone",
+        "Kore" to "Clear alto",
+        "Puck" to "Conversational",
+        "Fenrir" to "Steady resonant",
+        "Aoede" to "Smooth expressive",
+        "Charon" to "Deep calm",
     )
 }

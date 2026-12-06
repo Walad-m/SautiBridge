@@ -5,6 +5,9 @@ import com.sautibridge.app.audio.WavData
 import com.sautibridge.app.model.AudioOutputDevice
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
@@ -15,6 +18,7 @@ import javax.sound.sampled.Mixer
 import javax.sound.sampled.SourceDataLine
 import javax.sound.sampled.TargetDataLine
 import kotlin.concurrent.thread
+import kotlin.math.sqrt
 
 actual fun createPlatformHttpClient(): HttpClient = HttpClient(CIO)
 
@@ -47,6 +51,12 @@ actual class PlatformStorage {
 }
 
 actual class PlatformAudioController {
+    private val _micLevel = MutableStateFlow(0f)
+    actual val micLevel: StateFlow<Float> = _micLevel.asStateFlow()
+
+    private val _playbackProgress = MutableStateFlow(0f)
+    actual val playbackProgress: StateFlow<Float> = _playbackProgress.asStateFlow()
+
     private val isRecordingFlag = AtomicBoolean(false)
     private var recordingLine: TargetDataLine? = null
     private var recordingThread: Thread? = null
@@ -77,13 +87,15 @@ actual class PlatformAudioController {
         isRecordingFlag.set(true)
 
         recordingThread = thread(isDaemon = true, name = "SautiBridge-Desktop-Rec") {
-            val buffer = ByteArray(2048)
+            val buffer = ByteArray(1280) // ~40ms at 16kHz PCM16
             while (isRecordingFlag.get()) {
                 val read = line.read(buffer, 0, buffer.size)
                 if (read > 0) {
                     out.write(buffer, 0, read)
+                    _micLevel.value = computeChunkLevel(buffer, read)
                 }
             }
+            _micLevel.value = 0f
         }
     }
 
@@ -98,6 +110,7 @@ actual class PlatformAudioController {
         recordingLine = null
         recordingThread = null
         recordedStream = null
+        _micLevel.value = 0f
 
         val sampleCount = rawBytes.size / 2
         val samples = ShortArray(sampleCount) { i ->
@@ -120,7 +133,6 @@ actual class PlatformAudioController {
             if (!supportsAudioOut) continue
 
             val lower = "${mixerInfo.name} ${mixerInfo.description}".lowercase()
-            // Java Sound exposes separate Port mixers for volume sliders; skip pure Port lines.
             if (lower.startsWith("port ")) continue
 
             val isVirtual = VIRTUAL_KEYWORDS.any { lower.contains(it) }
@@ -134,7 +146,7 @@ actual class PlatformAudioController {
         val sorted = devices.distinctBy { it.id }
             .sortedWith(compareByDescending<AudioOutputDevice> { it.isVirtualMicCandidate }.thenBy { it.name })
         return if (sorted.isEmpty()) {
-            listOf(AudioOutputDevice(id = DEFAULT_DEVICE_ID, name = "System Default Output", isVirtualMicCandidate = false))
+            listOf(AudioOutputDevice(id = DEFAULT_DEVICE_ID, name = "System Speakers", isVirtualMicCandidate = false))
         } else {
             sorted
         }
@@ -148,34 +160,37 @@ actual class PlatformAudioController {
         stopPlayback()
         val wav = WavCodec.decodeWav(wavBytes)
         isPlayingFlag.set(true)
+        _playbackProgress.value = 0f
 
         thread(isDaemon = true, name = "SautiBridge-Desktop-Play") {
             try {
                 val mixer = findMixerByName(outputDeviceId)
-                val (line, playSamples, playRate, channels) = openCompatibleLine(mixer, wav)
+                val (line, playSamples, _, channels) = openCompatibleLine(mixer, wav)
                 activePlaybackLine = line
                 line.start()
 
                 val pcmBytes = toLittleEndianBytes(playSamples, channels)
+                val totalBytes = pcmBytes.size.coerceAtLeast(1)
                 val chunkSize = 4096
                 var offset = 0
                 while (isPlayingFlag.get() && offset < pcmBytes.size) {
                     val len = minOf(chunkSize, pcmBytes.size - offset)
                     line.write(pcmBytes, offset, len)
                     offset += len
+                    _playbackProgress.value = (offset.toFloat() / totalBytes).coerceIn(0f, 1f)
                 }
                 if (isPlayingFlag.get()) {
                     line.drain()
+                    _playbackProgress.value = 1f
                 }
                 line.stop()
                 line.close()
-                // Keep unused param warning quiet cleanly if future logging uses playRate
-                if (playRate < 0) Unit
             } catch (_: Throwable) {
-                // Handled gracefully on playback termination.
+                // Playback terminated cleanly.
             } finally {
                 activePlaybackLine = null
                 isPlayingFlag.set(false)
+                _playbackProgress.value = 0f
                 onComplete()
             }
         }
@@ -189,6 +204,7 @@ actual class PlatformAudioController {
             runCatching { line.close() }
         }
         activePlaybackLine = null
+        _playbackProgress.value = 0f
     }
 
     actual fun speakFallbackTts(
@@ -196,37 +212,41 @@ actual class PlatformAudioController {
         outputDeviceId: String?,
         onComplete: () -> Unit,
     ): Result<Unit> = runCatching {
+        thread(isDaemon = true, name = "SautiBridge-Win-TTS") {
+            val wavResult = synthesizeLocalTtsWav(text)
+            wavResult.onSuccess { wav ->
+                val bytes = WavCodec.encodePcm16Mono(wav.samples, wav.sampleRate)
+                playWav(bytes, outputDeviceId, onComplete)
+            }.onFailure {
+                onComplete()
+            }
+        }
+    }
+
+    actual fun synthesizeLocalTtsWav(text: String): Result<WavData> = runCatching {
         val osName = System.getProperty("os.name").orEmpty().lowercase()
-        if (!osName.contains("win")) {
-            error("Offline device TTS fallback uses Windows System.Speech; add a Gemini API key for cross-platform TTS.")
+        check(osName.contains("win")) {
+            "Connect Gemini or Fish Audio in My Voice for cross-platform voice synthesis."
         }
         val tempWav = File.createTempFile("sautibridge_tts_", ".wav")
-        val sanitized = text.replace("'", "''")
-        val escapedPath = tempWav.absolutePath.replace("'", "''")
-        val psScript =
-            "Add-Type -AssemblyName System.Speech; " +
-                "\$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; " +
-                "\$s.SetOutputToWaveFile('$escapedPath'); " +
-                "\$s.Speak('$sanitized'); " +
-                "\$s.Dispose()"
-
-        thread(isDaemon = true, name = "SautiBridge-Win-TTS") {
-            try {
-                val process = ProcessBuilder("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", psScript)
-                    .redirectErrorStream(true)
-                    .start()
-                process.waitFor()
-                if (tempWav.exists() && tempWav.length() > 44) {
-                    val bytes = tempWav.readBytes()
-                    playWav(bytes, outputDeviceId, onComplete)
-                } else {
-                    onComplete()
-                }
-            } catch (_: Throwable) {
-                onComplete()
-            } finally {
-                tempWav.delete()
-            }
+        try {
+            val sanitized = text.replace("'", "''").replace("\n", " ")
+            val escapedPath = tempWav.absolutePath.replace("'", "''")
+            val psScript =
+                "Add-Type -AssemblyName System.Speech; " +
+                    "\$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; " +
+                    "\$s.Rate = -1; " +
+                    "\$s.SetOutputToWaveFile('$escapedPath'); " +
+                    "\$s.Speak('$sanitized'); " +
+                    "\$s.Dispose()"
+            val process = ProcessBuilder("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", psScript)
+                .redirectErrorStream(true)
+                .start()
+            process.waitFor()
+            check(tempWav.exists() && tempWav.length() > 44) { "System voice synthesis unavailable." }
+            WavCodec.decodeWav(tempWav.readBytes())
+        } finally {
+            tempWav.delete()
         }
     }
 
@@ -245,11 +265,26 @@ actual class PlatformAudioController {
             }
             ShareResult(
                 success = true,
-                message = "Saved to ${outFile.absolutePath} — drag straight into WhatsApp Desktop or Telegram!",
+                message = "Saved to Documents/SautiBridge/$fileName — ready to drop into WhatsApp.",
             )
         }.getOrElse { err ->
-            ShareResult(success = false, message = err.message ?: "Failed to export .wav file.")
+            ShareResult(success = false, message = err.message ?: "Could not save audio file.")
         }
+    }
+
+    private fun computeChunkLevel(buffer: ByteArray, length: Int): Float {
+        val sampleCount = length / 2
+        if (sampleCount <= 0) return 0f
+        var sumSq = 0.0
+        for (i in 0 until sampleCount) {
+            val lo = buffer[i * 2].toInt() and 0xFF
+            val hi = buffer[i * 2 + 1].toInt()
+            val sample = ((hi shl 8) or lo).toDouble() / 32_768.0
+            sumSq += sample * sample
+        }
+        val rms = sqrt(sumSq / sampleCount).toFloat()
+        // Boost gentle whisper sensitivity so live orb visibly responds even to soft speech.
+        return (rms * 5.5f).coerceIn(0f, 1f)
     }
 
     private fun findMixerByName(deviceId: String?): Mixer? {
@@ -291,7 +326,6 @@ actual class PlatformAudioController {
                 lastErr = err
             }
         }
-        // Final fallback to system default line at 48kHz stereo
         val fallbackFormat = AudioFormat(48_000f, 16, 2, true, false)
         val fallbackLine = AudioSystem.getSourceDataLine(fallbackFormat)
         fallbackLine.open(fallbackFormat)
